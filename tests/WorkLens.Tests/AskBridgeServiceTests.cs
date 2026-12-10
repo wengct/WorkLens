@@ -30,7 +30,7 @@ public sealed class AskBridgeServiceTests
             @echo off
             echo %~1>>"{{invocationLog}}"
             if /I "%~1"=="close" exit /b 0
-            echo ARGS=%*
+            echo FLAGS=%~3 %~4=%~5
             echo {"reportId":"{{reportId}}","workEntryIds":["{{entryId}}"],"totalHours":1,"body":"ok"}
             """);
 

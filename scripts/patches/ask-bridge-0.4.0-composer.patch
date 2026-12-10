@@ -1,0 +1,452 @@
+diff --git a/src/composer.cjs b/src/composer.cjs
+new file mode 100644
+index 0000000..fb0d146
+--- /dev/null
++++ b/src/composer.cjs
+@@ -0,0 +1,104 @@
++'use strict';
++
++// Embedded in the provider page by submit_regular_prompt.
++globalThis.AskBridgeComposer = (() => {
++  const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
++  const normalize = text => String(text || '').replace(/\r\n?/g, '\n').replace(/\n$/, '');
++  const read = el => {
++    if ('value' in el) return normalize(el.value);
++    // Selection serialization matches copied plain text. Chrome innerText can
++    // add an extra newline for an empty <div><br></div> paragraph.
++    const selection = getSelection();
++    const saved = Array.from({ length: selection.rangeCount }, (_, i) => selection.getRangeAt(i).cloneRange());
++    const range = document.createRange();
++    range.selectNodeContents(el);
++    selection.removeAllRanges();
++    selection.addRange(range);
++    const text = selection.toString();
++    selection.removeAllRanges();
++    saved.forEach(item => selection.addRange(item));
++    return normalize(text);
++  };
++  const visible = el => {
++    if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
++    const style = getComputedStyle(el);
++    const rect = el.getBoundingClientRect();
++    return style.display !== 'none' && style.visibility !== 'hidden' &&
++      style.opacity !== '0' && rect.width > 0 && rect.height > 0;
++  };
++
++  async function submit(prompt, composerSelectors, sendSelectors, stopSelectors) {
++    if (globalThis.__askBridgeComposerBusy) {
++      throw new Error('Another prompt submission is already running; nothing was inserted');
++    }
++    globalThis.__askBridgeComposerBusy = true;
++    try {
++      const el = composerSelectors.flatMap(selector => Array.from(document.querySelectorAll(selector)))
++        .find(visible);
++      if (!el) throw new Error('Visible composer not found');
++      if (el.readOnly || el.getAttribute('contenteditable') === 'false') {
++        throw new Error('Composer is not editable');
++      }
++      const expected = normalize(prompt);
++      if (!expected) throw new Error('Empty prompt cannot be submitted');
++      el.focus();
++
++      if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
++        // DOM Range selects child nodes, not a textarea's value. Use the native
++        // setter so controlled React inputs receive a real value transition.
++        const prototype = el instanceof HTMLTextAreaElement
++          ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
++        Object.getOwnPropertyDescriptor(prototype, 'value').set.call(el, prompt);
++        el.setSelectionRange(prompt.length, prompt.length);
++        el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: prompt }));
++        el.dispatchEvent(new Event('change', { bubbles: true }));
++      } else {
++        // One native editing transaction replaces the entire rich-text draft.
++        // Do not synthesize paste then retry after an arbitrary delay: a late
++        // paste handler can append the same prompt after the fallback inserted it.
++        const range = document.createRange();
++        range.selectNodeContents(el);
++        const selection = getSelection();
++        selection.removeAllRanges();
++        selection.addRange(range);
++        if (!document.execCommand('insertText', false, prompt)) {
++          throw new Error('Composer rejected replacement; nothing was submitted');
++        }
++      }
++
++      // Wait for the editor's state update, then verify the full text. Existing
++      // nonempty drafts must never count as evidence that insertion succeeded.
++      await delay(150);
++      if (!el.isConnected || read(el) !== expected) {
++        throw new Error('Composer text does not match this prompt; nothing was submitted');
++      }
++
++      let button;
++      for (let attempt = 0; attempt < 150; attempt++) {
++        if (!el.isConnected || read(el) !== expected) {
++          throw new Error('Composer changed before submission; nothing was submitted');
++        }
++        button = sendSelectors.flatMap(selector => Array.from(document.querySelectorAll(selector)))
++          .find(candidate => visible(candidate) && !stopSelectors.some(selector => candidate.matches(selector)));
++        if (button) break;
++        await delay(100);
++      }
++      if (!button) throw new Error('Send button did not become enabled; nothing was submitted');
++      button.click();
++
++      // A click is not delivery. A failed submit can leave a draft which the
++      // next CLI invocation sees again. Never click or insert a second time.
++      for (let attempt = 0; attempt < 50; attempt++) {
++        await delay(100);
++        const current = composerSelectors.flatMap(selector => Array.from(document.querySelectorAll(selector)))
++          .find(visible);
++        if (current && read(current) === '') return { ok: true, composerCleared: true };
++      }
++      throw new Error('Send was clicked but composer was not cleared; delivery is unconfirmed; do not retry automatically');
++    } finally {
++      globalThis.__askBridgeComposerBusy = false;
++    }
++  }
++
++  return { submit };
++})();
+diff --git a/src/main.rs b/src/main.rs
+index 3a9411a..f8bf07e 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -666,7 +666,7 @@ fn parse_chatgpt_agent_prompt(prompt: &str) -> Option<ChatGptAgentPrompt<'_>> {
+ 
+ #[derive(Parser)]
+ #[command(name = "ask-bridge")]
+-#[command(version = "0.4.0")]
++#[command(version = "0.4.0+worklens.composer.1")]
+ #[command(disable_version_flag = true)]
+ #[command(about = "AI browser CLI - Ask ChatGPT, Gemini or Claude from your Terminal with your subscription", long_about = None)]
+ struct Cli {
+@@ -7466,7 +7466,7 @@ fn switch_semantic_option(
+     let mut status = String::from("pending");
+     // ChatGPT may wait up to 5s for the picker and traverse six nested levels
+     // twice when post-click verification must reopen the menu.
+-    while status == "pending" && wait_cycles < 180 {
++    while status == "pending" && wait_cycles < 240 {
+         thread::sleep(Duration::from_millis(200));
+         let check_result = call_mcp_tool(
+             config_path,
+@@ -7806,9 +7806,9 @@ fn wait_for_submit_status(config_path: &str) -> Result<String, String> {
+     let mut wait_cycles = 0;
+     let mut status = String::from("pending");
+ 
+-    // Page-side submission scripts may wait up to 15s for ChatGPT/Gemini to
+-    // enable the send button, so keep this host-side polling window longer.
+-    while status == "pending" && wait_cycles < 180 {
++    // Allow replacement verification, up to 15s for the send button, and 5s
++    // for the composer to clear after the single submit attempt.
++    while status == "pending" && wait_cycles < 240 {
+         thread::sleep(Duration::from_millis(100));
+         let check_res = call_mcp_tool(
+             config_path,
+@@ -8009,116 +8009,18 @@ fn submit_regular_prompt(
+     let prompt_json = serde_json::to_string(prompt)
+         .map_err(|e| format!("Failed to serialize prompt text: {}", e))?;
+     let set_and_submit_js = r#"() => {
+-            window.__submit_status = 'pending';
+-            (async () => {
+-                try {
+-                    const composerSelectors = __COMPOSER_SELECTORS__;
+-                    const sendSelectors = __SEND_SELECTORS__;
+-                    const stopSelectors = __STOP_SELECTORS__;
+-                    const isVisible = (el) => {
+-                        if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+-                        const style = window.getComputedStyle(el);
+-                        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+-                        const rect = el.getBoundingClientRect();
+-                        return rect.width > 0 && rect.height > 0;
+-                    };
+-                    const isStopButton = (el) => stopSelectors.some((s) => {
+-                        try { return el.matches(s); } catch (e) { return false; }
+-                    });
+-
+-                    const el = composerSelectors.map((s) => document.querySelector(s)).find(Boolean);
+-                    if (!el) {
+-                        window.__submit_status = 'error: composer not found';
+-                        return;
+-                    }
+-                    el.focus();
+-                    
+-                    const value = __PROMPT__;
+-                    el.focus();
+-                    
+-                    try {
+-                        const range = document.createRange();
+-                        range.selectNodeContents(el);
+-                        const sel = window.getSelection();
+-                        sel.removeAllRanges();
+-                        sel.addRange(range);
+-                    } catch (e) {}
+-                    
+-                    let pasted = false;
+-                    try {
+-                        const dataTransfer = new DataTransfer();
+-                        dataTransfer.setData('text/plain', value);
+-                        const event = new ClipboardEvent('paste', {
+-                            bubbles: true,
+-                            cancelable: true
+-                        });
+-                        Object.defineProperty(event, 'clipboardData', {
+-                            value: dataTransfer,
+-                            writable: false,
+-                            configurable: true
+-                        });
+-                        el.dispatchEvent(event);
+-                        // 等待 React 非同步處理 paste 事件，避免同步讀取仍為空而誤判
+-                        // paste 失敗，導致 insertText fallback 重複插入文字（pingping）。
+-                        await new Promise(r => setTimeout(r, 50));
+-                        
+-                        const currentText = typeof el.value !== 'undefined' ? el.value : el.textContent;
+-                        if (currentText && currentText.trim().length > 0) {
+-                            pasted = true;
+-                        }
+-                    } catch (e) {}
+-                    
+-                    if (!pasted) {
+-                        const success = document.execCommand('insertText', false, value);
+-                        if (!success) {
+-                            if (typeof el.value !== 'undefined') {
+-                                el.value = value;
+-                                if (el._valueTracker) {
+-                                    el._valueTracker.setValue('');
+-                                }
+-                            } else {
+-                                el.innerText = value;
+-                            }
+-                            el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: value }));
+-                            el.dispatchEvent(new Event('change', { bubbles: true }));
+-                        }
+-                    }
+-                    
+-                    const findAndClickSendButton = () => {
+-                        for (const s of sendSelectors) {
+-                            const btn = document.querySelector(s);
+-                            // ChatGPT 的送出/停止按鈕共用 #composer-submit-button，
+-                            // 必須排除停止型態，否則會誤點成「停止回應」。
+-                            if (isVisible(btn) && !isStopButton(btn)) {
+-                                btn.click();
+-                                return { ok: true, clicked: true, buttonLabel: btn.getAttribute('aria-label') };
+-                            }
+-                        }
+-                        return null;
+-                    };
+-                    
+-                    let result = findAndClickSendButton();
+-                    if (result) {
+-                        window.__submit_status = 'success:' + JSON.stringify(result);
+-                        return;
+-                    }
+-
+-                    for (let i = 0; i < 150; i++) {
+-                        await new Promise(r => setTimeout(r, 100));
+-                        result = findAndClickSendButton();
+-                        if (result) {
+-                            window.__submit_status = 'success:' + JSON.stringify(result);
+-                            return;
+-                        }
+-                    }
+-                    
+-                    window.__submit_status = 'error: Send button did not become active/enabled';
+-                } catch (e) {
+-                    window.__submit_status = 'error: ' + e.message;
+-                }
+-            })();
+-            return true;
+-        }"#
++        window.__submit_status = 'pending';
++        __COMPOSER_HELPER__
++        globalThis.AskBridgeComposer.submit(
++            __PROMPT__, __COMPOSER_SELECTORS__, __SEND_SELECTORS__, __STOP_SELECTORS__
++        ).then(result => {
++            window.__submit_status = 'success:' + JSON.stringify(result);
++        }).catch(error => {
++            window.__submit_status = 'error: ' + error.message;
++        });
++        return true;
++    }"#
++    .replace("__COMPOSER_HELPER__", include_str!("composer.cjs"))
+     .replace("__COMPOSER_SELECTORS__", provider.composer_selectors_json())
+     .replace("__SEND_SELECTORS__", provider.send_button_selectors_json())
+     .replace("__STOP_SELECTORS__", provider.stop_button_selectors_json())
+@@ -8127,19 +8029,14 @@ fn submit_regular_prompt(
+     let start_res = call_mcp_tool(
+         config_path,
+         "evaluate_script",
+-        serde_json::json!({
+-            "function": set_and_submit_js
+-        }),
++        serde_json::json!({ "function": set_and_submit_js }),
+     )?;
+-
+     let start_parsed = parse_script_result(&start_res)?;
+     if !start_parsed.as_bool().unwrap_or(false) {
+         return Err("Failed to initiate text entry and submission script".to_string());
+     }
+-
+     wait_for_submit_status(config_path)
+ }
+-
+ fn submit_chatgpt_agent_prompt(
+     config_path: &str,
+     parts: &ChatGptAgentPrompt<'_>,
+diff --git a/tests/composer-browser.test.cjs b/tests/composer-browser.test.cjs
+new file mode 100644
+index 0000000..7b022bd
+--- /dev/null
++++ b/tests/composer-browser.test.cjs
+@@ -0,0 +1,151 @@
++'use strict';
++
++const assert = require('node:assert/strict');
++const fs = require('node:fs');
++const path = require('node:path');
++const { test, before, after } = require('node:test');
++const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright-core');
++
++const source = fs.readFileSync(process.env.ASK_BRIDGE_SOURCE || path.join(__dirname, '../src/main.rs'), 'utf8');
++const regular = source.slice(source.indexOf('fn submit_regular_prompt('));
++const template = regular.match(/let set_and_submit_js = r#"([\s\S]*?)"#/)[1];
++const helperPath = path.join(__dirname, '../src/composer.cjs');
++const helper = fs.existsSync(helperPath) ? fs.readFileSync(helperPath, 'utf8') : '';
++const buildScript = prompt => template
++  .replace('__COMPOSER_HELPER__', () => helper)
++  .replace('__COMPOSER_SELECTORS__', '["#prompt-textarea"]')
++  .replace('__SEND_SELECTORS__', '["button[type=submit]"]')
++  .replace('__STOP_SELECTORS__', '["[data-stop]"]')
++  .replace('__PROMPT__', () => JSON.stringify(prompt));
++
++let browser;
++before(async () => {
++  browser = await chromium.launch({ headless: true, channel: 'chrome' });
++});
++after(async () => { await browser?.close(); });
++
++async function fixture(options = {}) {
++  const page = await browser.newPage();
++  await page.setContent(`<form>${options.rich
++    ? '<div id="prompt-textarea" contenteditable="true"></div>'
++    : '<textarea id="prompt-textarea"></textarea>'}<button type="submit">Send</button></form>`);
++  await page.evaluate(options => {
++    const el = document.querySelector('#prompt-textarea');
++    window.sent = [];
++    window.pasteCount = 0;
++    window.clickCount = 0;
++    const read = () => {
++      if ('value' in el) return el.value;
++      // Capture the browser's copied plain text, as opposed to innerText's
++      // additional layout newline for empty div paragraphs.
++      const range = document.createRange();
++      range.selectNodeContents(el);
++      getSelection().removeAllRanges();
++      getSelection().addRange(range);
++      return getSelection().toString();
++    };
++    const write = text => { if ('value' in el) el.value = text; else el.innerText = text; };
++    write('OLD-REPORT-PROMPT');
++    el.focus();
++    if ('setSelectionRange' in el) el.setSelectionRange(el.value.length, el.value.length);
++    el.addEventListener('paste', event => {
++      event.preventDefault();
++      window.pasteCount++;
++      const text = event.clipboardData.getData('text/plain');
++      const paste = () => {
++        if ('setRangeText' in el) el.setRangeText(text, el.selectionStart, el.selectionEnd, 'end');
++        else document.execCommand('insertText', false, text);
++        el.dispatchEvent(new Event('input', { bubbles: true }));
++      };
++      if (options.delayedPaste) setTimeout(paste, 250); else paste();
++    });
++    document.querySelector('form').addEventListener('submit', event => {
++      event.preventDefault();
++      window.clickCount++;
++      if (options.ignoreSubmit) return;
++      window.sent.push(read());
++      write('');
++    });
++    if (options.rejectInsert) document.execCommand = () => false;
++    if (options.revertInput) el.addEventListener('input', () => {
++      setTimeout(() => write('OLD-REPORT-PROMPT'), 25);
++    });
++    if (options.stopButton) document.querySelector('button').setAttribute('data-stop', '');
++  }, options);
++  return page;
++}
++
++async function run(page, prompt) {
++  await page.evaluate(`(${buildScript(prompt)})()`);
++  await page.waitForFunction(() => window.__submit_status !== 'pending', null, { timeout: 24000 });
++  return page.evaluate(() => ({
++    status: window.__submit_status, sent: window.sent,
++    pasteCount: window.pasteCount, clickCount: window.clickCount,
++    draft: 'value' in document.querySelector('#prompt-textarea')
++      ? document.querySelector('#prompt-textarea').value : document.querySelector('#prompt-textarea').innerText,
++  }));
++}
++
++for (const [name, options] of [
++  ['textarea draft', {}],
++  ['rich-text draft', { rich: true }],
++  ['delayed textarea paste handler', { delayedPaste: true }],
++  ['delayed rich-text paste handler', { rich: true, delayedPaste: true }],
++]) {
++  test(`replaces ${name} with exactly one prompt`, async () => {
++    const page = await fixture(options);
++    try {
++      const prompt = 'NEW-REPORT-PROMPT\n\n第二行 "quotes" {json}\n末行';
++      const result = await run(page, prompt);
++      assert.match(result.status, /^success:/);
++      assert.deepEqual(result.sent, [prompt]);
++      await page.waitForTimeout(400);
++      assert.equal(await page.locator('#prompt-textarea').evaluate(el => 'value' in el ? el.value : el.innerText), '');
++      assert.equal(result.clickCount, 1);
++    } finally { await page.close(); }
++  });
++}
++
++test('successive reports in the same composer never accumulate old drafts', async () => {
++  const page = await fixture();
++  try {
++    for (let i = 0; i < 36; i++) {
++      assert.match((await run(page, `REPORT-${i}`)).status, /^success:/);
++    }
++    assert.deepEqual(await page.evaluate(() => window.sent), Array.from({ length: 36 }, (_, i) => `REPORT-${i}`));
++  } finally { await page.close(); }
++});
++
++for (const [name, options] of [
++  ['editor rejects the editing transaction', { rich: true, rejectInsert: true }],
++  ['controlled editor restores the old draft', { revertInput: true }],
++]) {
++  test(`does not send when ${name}`, async () => {
++    const page = await fixture(options);
++    try {
++      const result = await run(page, 'NEW-REPORT-PROMPT');
++      assert.match(result.status, /^error:/);
++      assert.deepEqual(result.sent, []);
++      assert.equal(result.clickCount, 0);
++    } finally { await page.close(); }
++  });
++}
++
++test('a click that leaves the draft behind is an error and is never retried', async () => {
++  const page = await fixture({ ignoreSubmit: true });
++  try {
++    const result = await run(page, 'NEW-REPORT-PROMPT');
++    assert.match(result.status, /^error:.*delivery is unconfirmed/);
++    assert.equal(result.clickCount, 1);
++    assert.deepEqual(result.sent, []);
++  } finally { await page.close(); }
++});
++
++test('does not click a stop-generation button', async () => {
++  const page = await fixture({ stopButton: true });
++  try {
++    const result = await run(page, 'NEW-REPORT-PROMPT');
++    assert.match(result.status, /^error: Send button/);
++    assert.equal(result.clickCount, 0);
++  } finally { await page.close(); }
++});

@@ -4,6 +4,16 @@ WorkLens 的所有重要變更皆記錄於此文件。
 
 ## [Unreleased]
 
+## [1.15.1] - 2026-12-11
+
+### 改善
+
+- 移除 AI 整理共用提示詞中專案為 null 時必須輸出「未分類」、不可猜測專案的限制。
+
+### 修正
+
+- 提供 Windows ask-bridge 0.4.0 輸入框累加提示詞的本機修復腳本與固定版本補丁：完整取代舊草稿、驗證全文及送出後清空狀態，附隔離瀏覽器回歸測試；安裝前備份 CLI 執行檔，送出結果不明時不自動重送。
+
 ## [1.15.0] - 2026-11-12
 
 ### 改善
@@ -355,7 +365,8 @@ WorkLens 的所有重要變更皆記錄於此文件。
 - SQLite 排程紀錄排序不再嘗試於伺服器端執行不支援的 `DateTimeOffset` 排序。
 - 側邊欄的發布版本現在會正確呈現數值，而非 Razor 運算式文字。
 
-[尚未發布]: https://github.com/wengct/WorkLens/compare/v1.15.0...HEAD
+[尚未發布]: https://github.com/wengct/WorkLens/compare/v1.15.1...HEAD
+[1.15.1]: https://github.com/wengct/WorkLens/compare/v1.15.0...v1.15.1
 [1.15.0]: https://github.com/wengct/WorkLens/compare/v1.14.2...v1.15.0
 [1.14.2]: https://github.com/wengct/WorkLens/compare/v1.14.1...v1.14.2
 [1.14.1]: https://github.com/wengct/WorkLens/compare/v1.14.0...v1.14.1

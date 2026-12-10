@@ -1,2 +1,4 @@
 *.sh text eol=lf
 *.yml text eol=lf
+# Unified patches retain upstream whitespace in removed lines and context.
+scripts/patches/*.patch whitespace=-blank-at-eol
